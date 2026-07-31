@@ -20,6 +20,7 @@ const MIRRORS: [&str; 6] = [
 
 pub enum DownloadEvent {
     Status(String),
+    Progress { downloaded: u64, total: Option<u64> },
     Done(PathBuf),
     Error(String),
 }
@@ -69,8 +70,27 @@ fn download(direct: &str, sender: &Sender<DownloadEvent>) -> Result<(), String> 
     let temporary = target.with_extension("download");
     let mut output =
         fs::File::create(&temporary).map_err(|error| format!("无法创建下载文件：{error}"))?;
-    std::io::copy(&mut response, &mut output)
-        .map_err(|error| format!("保存下载文件失败：{error}"))?;
+    let total = response.content_length();
+    let mut downloaded = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    sender
+        .send(DownloadEvent::Progress { downloaded, total })
+        .ok();
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| format!("读取下载数据失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("保存下载文件失败：{error}"))?;
+        downloaded += read as u64;
+        sender
+            .send(DownloadEvent::Progress { downloaded, total })
+            .ok();
+    }
     output.flush().map_err(|error| error.to_string())?;
     if target.exists() {
         fs::remove_file(&target).map_err(|error| format!("无法替换已有文件：{error}"))?;

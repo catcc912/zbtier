@@ -69,12 +69,14 @@ pub struct App {
     upload_history: VecDeque<f64>,
     brand_icon: egui::TextureHandle,
     download_rx: Option<Receiver<DownloadEvent>>,
+    download_progress: Option<(u64, Option<u64>)>,
     detect_rx: Option<Receiver<Result<(u16, std::path::PathBuf), String>>>,
     creating_room: bool,
     runtime_dir: String,
     server_listeners: String,
     release_url: String,
     launchers: Vec<LauncherInstall>,
+    join_port: Option<u16>,
 }
 
 impl App {
@@ -122,6 +124,7 @@ impl App {
             upload_history: VecDeque::with_capacity(60),
             brand_icon,
             download_rx: None,
+            download_progress: None,
             detect_rx: None,
             creating_room: false,
             runtime_dir: core::app_dir().display().to_string(),
@@ -129,6 +132,7 @@ impl App {
                 .unwrap_or_default(),
             release_url: String::new(),
             launchers: launcher::detect_launchers(),
+            join_port: None,
         }
     }
 
@@ -137,6 +141,9 @@ impl App {
             while let Ok(event) = receiver.try_recv() {
                 match event {
                     DownloadEvent::Status(status) => self.status = status,
+                    DownloadEvent::Progress { downloaded, total } => {
+                        self.download_progress = Some((downloaded, total));
+                    }
                     DownloadEvent::Done(path) => {
                         self.status = format!("Release 文件已下载：{}", path.display());
                         self.download_rx = None;
@@ -263,11 +270,20 @@ impl App {
         match result {
             Ok((invite, runtime)) => {
                 self.invite_output = invite.encode();
+                let announcement = LanAnnouncer::start_host(port, runtime.handle());
                 self.begin_monitor(runtime.handle());
                 self.running = Some(runtime);
                 self.session_state = SessionState::Connected;
                 self.save_peers();
-                self.status = format!("房间已启动，LAN 端口 {port}，请复制邀请码给好友");
+                self.status = match announcement {
+                    Ok(announcer) => {
+                        self.lan_announcer = Some(announcer);
+                        format!("房间已启动，LAN 端口 {port}，请复制邀请码给好友")
+                    }
+                    Err(error) => format!(
+                        "房间已启动，但向玩家发布 LAN 世界失败：{error}；玩家仍可手动连接房主虚拟 IP"
+                    ),
+                };
             }
             Err(error) => {
                 self.invite_output.clear();
@@ -283,21 +299,24 @@ impl App {
         }
         self.session_state = SessionState::Starting;
         let result = Invite::decode(&self.invite_input).and_then(|invite| {
-            let port = invite.port;
             let peers = core::parse_peers(&self.peers);
             let listeners = core::parse_peers(&self.server_listeners);
-            embedded::Runtime::start_join(&invite, port, &peers, &listeners)
-                .map(|runtime| (port, runtime))
+            let runtime = embedded::Runtime::start_join(&invite, &peers, &listeners)?;
+            let port = runtime
+                .local_port()
+                .ok_or_else(|| "本地 Minecraft 入口未启动".to_string())?;
+            Ok((port, runtime))
         });
         match result {
             Ok((port, runtime)) => {
                 self.begin_monitor(runtime.handle());
-                self.lan_announcer = LanAnnouncer::start(port, "zbtier 联机世界".into()).ok();
+                self.lan_announcer = None;
+                self.join_port = Some(port);
                 self.running = Some(runtime);
                 self.session_state = SessionState::Connected;
                 self.save_peers();
                 self.status = format!(
-                    "已加入房间，世界将自动出现在 Minecraft 局域网列表（127.0.0.1:{port}）"
+                    "已加入房间，本地地址为 127.0.0.1:{port}；Minecraft 局域网列表将显示房主虚拟 IP"
                 );
             }
             Err(error) => {
@@ -306,13 +325,13 @@ impl App {
             }
         }
     }
-
     fn stop(&mut self) {
         self.session_state = SessionState::Stopping;
         self.lan_announcer = None;
         self.monitor = None;
         self.metrics_rx = None;
         self.running = None;
+        self.join_port = None;
         self.session_state = SessionState::Idle;
         self.status = "联机已停止".into();
         self.metrics = NetworkMetrics::default();
@@ -447,22 +466,7 @@ impl App {
 
     fn dashboard(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                tab_button(
-                    ui,
-                    &mut self.room_page,
-                    RoomPage::Host,
-                    '\u{e605}',
-                    "创建房间",
-                );
-                tab_button(
-                    ui,
-                    &mut self.room_page,
-                    RoomPage::Join,
-                    '\u{e65d}',
-                    "加入房间",
-                );
-            });
+            room_tabs(ui, &mut self.room_page);
             ui.add_space(18.0);
             match self.room_page {
                 RoomPage::Host => self.host_panel(ui, context),
@@ -542,7 +546,7 @@ impl App {
                     ui.label(RichText::new("请查看 Minecraft 聊天栏中的“本地游戏已在端口 XXXXX 上开启”，并填写该端口。").size(11.0).color(MUTED));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.add(singleline_input(&mut self.manual_host_port, "例如：52493").desired_width(220.0));
+                        singleline_input(ui, &mut self.manual_host_port, "例如：52493", Some(220.0));
                         if ui.add(egui::Button::new("使用此端口创建").fill(PRIMARY).corner_radius(8)).clicked() {
                             self.create_room_with_manual_port();
                         }
@@ -628,10 +632,8 @@ impl App {
         info_banner(ui, "粘贴房主发送的 WZB 邀请码，端口会从邀请码中自动读取。");
         ui.add_space(16.0);
         field_label(ui, "邀请码");
-        let invite_response = ui.add(singleline_input(
-            &mut self.invite_input,
-            "WZB-端口-房间-密钥",
-        ));
+        let invite_response =
+            singleline_input(ui, &mut self.invite_input, "WZB-端口-房间-密钥", None);
         ui.add_space(18.0);
         if self.running.is_none() {
             let submit = invite_response.lost_focus()
@@ -644,8 +646,8 @@ impl App {
                 self.start_join();
             }
         } else {
-            if let Ok(invite) = Invite::decode(&self.invite_input) {
-                let address = format!("127.0.0.1:{}", invite.port);
+            if let Some(port) = self.join_port {
+                let address = format!("127.0.0.1:{port}");
                 egui::Frame::new()
                     .fill(Color32::from_rgb(236, 253, 245))
                     .stroke(Stroke::new(2.0, Color32::from_rgb(16, 185, 129)))
@@ -889,7 +891,7 @@ impl App {
                     .color(TEXT),
             );
             ui.add_space(8.0);
-            key_value(ui, "集成方式", "Rust 源码内嵌（不使用 easytier-cli）");
+            key_value(ui, "集成方式", "Rust 源码内嵌");
             key_value(ui, "EasyTier 版本", easytier::VERSION);
             key_value(
                 ui,
@@ -969,10 +971,12 @@ impl App {
                 .color(MUTED),
             );
             ui.add_space(8.0);
-            ui.add(singleline_input(
+            singleline_input(
+                ui,
                 &mut self.release_url,
                 "https://github.com/owner/repo/releases/download/tag/file.zip",
-            ));
+                None,
+            );
             ui.add_space(10.0);
             if ui
                 .add_enabled(
@@ -985,6 +989,27 @@ impl App {
             {
                 self.download();
             }
+            if let Some((downloaded, total)) = self.download_progress {
+                ui.add_space(10.0);
+                let fraction = total
+                    .filter(|total| *total > 0)
+                    .map(|total| (downloaded as f32 / total as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let text = match total {
+                    Some(total) => format!(
+                        "{} / {}",
+                        format_download_bytes(downloaded),
+                        format_download_bytes(total)
+                    ),
+                    None => format!("已下载 {}", format_download_bytes(downloaded)),
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .animate(total.is_none() && self.download_rx.is_some())
+                        .text(text)
+                        .desired_width(ui.available_width()),
+                );
+            }
         });
         ui.add_space(18.0);
         card(ui, |ui| {
@@ -996,7 +1021,7 @@ impl App {
             );
             ui.add_space(10.0);
             ui.add_enabled_ui(self.running.is_none(), |ui| {
-                ui.add(singleline_input(&mut self.runtime_dir, "请输入绝对路径"));
+                singleline_input(ui, &mut self.runtime_dir, "请输入绝对路径", None);
                 ui.add_space(10.0);
                 if ui
                     .add(
@@ -1026,7 +1051,7 @@ impl App {
                     .color(MUTED),
             );
             ui.add_space(8.0);
-            ui.add(multiline_input(&mut self.peers, 4));
+            multiline_input(ui, &mut self.peers, 4);
             ui.add_space(14.0);
             ui.label(
                 RichText::new("EasyTier 服务器监听")
@@ -1040,7 +1065,7 @@ impl App {
                     .color(MUTED),
             );
             ui.add_space(8.0);
-            ui.add(multiline_input(&mut self.server_listeners, 3));
+            multiline_input(ui, &mut self.server_listeners, 3);
             ui.add_space(10.0);
             if ui
                 .add(
@@ -1129,7 +1154,7 @@ fn user_item(ui: &mut egui::Ui, user: &PeerInfo) {
         user.connection,
         user.version,
     );
-    egui::Frame::new()
+    let response = egui::Frame::new()
         .fill(if user.local {
             Color32::from_rgb(230, 240, 255)
         } else {
@@ -1165,36 +1190,61 @@ fn user_item(ui: &mut egui::Ui, user: &PeerInfo) {
         })
         .response
         .on_hover_text(details);
+    response.context_menu(|ui| {
+        if ui.button("复制 IP").clicked() {
+            ui.ctx().copy_text(user.ipv4.clone());
+            ui.close();
+        }
+    });
     ui.add_space(5.0);
 }
-
-fn singleline_input<'a>(text: &'a mut String, hint: &'static str) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(text)
-        .hint_text(hint)
-        .desired_width(f32::INFINITY)
-        .margin(egui::Margin::symmetric(12, 10))
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgb(247, 249, 251))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(218, 221, 225)))
-                .corner_radius(9),
-        )
+fn singleline_input(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &'static str,
+    width: Option<f32>,
+) -> egui::Response {
+    let width = width.unwrap_or_else(|| ui.available_width());
+    let content_width = (width - 28.0).max(40.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(247, 249, 251))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(218, 221, 225)))
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(content_width);
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .desired_width(content_width)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO),
+            )
+        })
+        .inner
 }
 
-fn multiline_input(text: &mut String, rows: usize) -> egui::TextEdit<'_> {
-    egui::TextEdit::multiline(text)
-        .desired_rows(rows)
-        .desired_width(f32::INFINITY)
-        .font(egui::TextStyle::Monospace)
-        .margin(egui::Margin::same(12))
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgb(247, 249, 251))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(218, 221, 225)))
-                .corner_radius(9),
-        )
+fn multiline_input(ui: &mut egui::Ui, text: &mut String, rows: usize) -> egui::Response {
+    let width = ui.available_width();
+    let content_width = (width - 28.0).max(40.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(247, 249, 251))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(218, 221, 225)))
+        .corner_radius(9)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(content_width);
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .desired_rows(rows)
+                    .desired_width(content_width)
+                    .font(egui::TextStyle::Monospace)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO),
+            )
+        })
+        .inner
 }
-
 fn icon_action_button(icon: char, label: &str, fill: Color32, width: f32) -> egui::Button<'_> {
     egui::Button::new((
         icon_text(icon, 18.0, Color32::WHITE),
@@ -1212,6 +1262,7 @@ fn icon_action_button(icon: char, label: &str, fill: Color32, width: f32) -> egu
 fn nav_button(ui: &mut egui::Ui, current: &mut Section, target: Section, icon: char, label: &str) {
     let selected = *current == target;
     let color = if selected { Color32::WHITE } else { MUTED };
+    let width = ui.available_width();
     let response = egui::Frame::new()
         .fill(if selected {
             PRIMARY
@@ -1221,6 +1272,7 @@ fn nav_button(ui: &mut egui::Ui, current: &mut Section, target: Section, icon: c
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(13, 10))
         .show(ui, |ui| {
+            ui.set_width((width - 26.0).max(1.0));
             ui.horizontal(|ui| {
                 ui.label(icon_text(icon, 19.0, color));
                 ui.label(RichText::new(label).size(15.0).strong().color(color));
@@ -1233,27 +1285,67 @@ fn nav_button(ui: &mut egui::Ui, current: &mut Section, target: Section, icon: c
     }
     ui.add_space(5.0);
 }
+fn room_tabs(ui: &mut egui::Ui, current: &mut RoomPage) {
+    let gap = 4.0;
+    let usable = (ui.available_width() - gap).max(2.0);
+    let target_ratio = if *current == RoomPage::Host { 0.7 } else { 0.3 };
+    let host_ratio =
+        ui.ctx()
+            .animate_value_with_time(ui.id().with("room-tab-ratio"), target_ratio, 0.26);
+    let host_width = usable * host_ratio;
+    let join_width = usable - host_width;
 
-fn tab_button(
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        room_tab_button(
+            ui,
+            current,
+            RoomPage::Host,
+            '\u{e605}',
+            "创建房间",
+            host_width,
+        );
+        room_tab_button(
+            ui,
+            current,
+            RoomPage::Join,
+            '\u{e65d}',
+            "加入房间",
+            join_width,
+        );
+    });
+}
+
+fn room_tab_button(
     ui: &mut egui::Ui,
     current: &mut RoomPage,
     target: RoomPage,
     icon: char,
     label: &str,
+    width: f32,
 ) {
     let selected = *current == target;
     let color = if selected { Color32::WHITE } else { MUTED };
-    let width = ui.available_width() / 2.0 - 5.0;
     let response = egui::Frame::new()
         .fill(if selected {
             PRIMARY_DARK
         } else {
             Color32::from_rgb(242, 244, 246)
         })
-        .corner_radius(8)
+        .stroke(Stroke::new(
+            1.0,
+            if selected {
+                PRIMARY_DARK
+            } else {
+                Color32::from_rgb(231, 234, 238)
+            },
+        ))
+        .corner_radius(9)
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_min_width(width - 28.0);
+            let content_width = (width - 28.0).max(1.0);
+            ui.set_min_width(content_width);
+            ui.set_max_width(content_width);
             ui.horizontal_centered(|ui| {
                 ui.label(icon_text(icon, 18.0, color));
                 ui.label(RichText::new(label).size(15.0).strong().color(color));
@@ -1265,7 +1357,6 @@ fn tab_button(
         *current = target;
     }
 }
-
 fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(CARD)
@@ -1344,6 +1435,17 @@ fn metric_card(ui: &mut egui::Ui, icon: char, title: &str, value: String, color:
             ui.label(RichText::new(title).size(12.0).strong().color(MUTED));
             ui.label(RichText::new(value).size(22.0).strong().color(TEXT));
         });
+}
+
+fn format_download_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 fn metric_value(value: Option<f64>, unit: &str) -> String {
