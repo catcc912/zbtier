@@ -10,6 +10,9 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use crate::{
     core::{self, Invite},
     download::{self, DownloadEvent},
+    embedded,
+    lan::LanAnnouncer,
+    launcher::{self, LauncherInstall},
     metrics::{Monitor, NetworkMetrics, PeerInfo},
 };
 
@@ -36,6 +39,15 @@ enum RoomPage {
     Join,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum SessionState {
+    Idle,
+    Starting,
+    Connected,
+    Stopping,
+    Failed(String),
+}
+
 pub struct App {
     section: Section,
     room_page: RoomPage,
@@ -46,7 +58,9 @@ pub struct App {
     invite_output: String,
     peers: String,
     status: String,
-    running: Option<core::Runtime>,
+    running: Option<embedded::Runtime>,
+    session_state: SessionState,
+    lan_announcer: Option<LanAnnouncer>,
     monitor: Option<Monitor>,
     metrics_rx: Option<Receiver<Result<NetworkMetrics, String>>>,
     metrics: NetworkMetrics,
@@ -58,6 +72,9 @@ pub struct App {
     detect_rx: Option<Receiver<Result<(u16, std::path::PathBuf), String>>>,
     creating_room: bool,
     runtime_dir: String,
+    server_listeners: String,
+    release_url: String,
+    launchers: Vec<LauncherInstall>,
 }
 
 impl App {
@@ -95,6 +112,8 @@ impl App {
             peers,
             status: "准备就绪".into(),
             running: None,
+            session_state: SessionState::Idle,
+            lan_announcer: None,
             monitor: None,
             metrics_rx: None,
             metrics: NetworkMetrics::default(),
@@ -106,6 +125,10 @@ impl App {
             detect_rx: None,
             creating_room: false,
             runtime_dir: core::app_dir().display().to_string(),
+            server_listeners: fs::read_to_string(core::app_dir().join("listeners.txt"))
+                .unwrap_or_default(),
+            release_url: String::new(),
+            launchers: launcher::detect_launchers(),
         }
     }
 
@@ -115,7 +138,7 @@ impl App {
                 match event {
                     DownloadEvent::Status(status) => self.status = status,
                     DownloadEvent::Done(path) => {
-                        self.status = format!("EasyTier 已安装：{}", path.display());
+                        self.status = format!("Release 文件已下载：{}", path.display());
                         self.download_rx = None;
                         break;
                     }
@@ -148,7 +171,7 @@ impl App {
                         self.detected_port = None;
                         self.invite_output.clear();
                         self.show_manual_host_port = true;
-                        self.status = format!("自动识别 LAN 端口失败：{error}，请手动填写端口");
+                        self.status = format!("自动识别 LAN 端口失败：{error}");
                     }
                 }
             }
@@ -174,10 +197,15 @@ impl App {
             }
         }
 
-        if let Some(runtime) = &mut self.running
-            && let Ok(Some(status)) = runtime.child.try_wait()
+        if let Some(runtime) = &self.running
+            && !runtime.is_running()
         {
-            self.status = core::format_exit(status);
+            let error = runtime
+                .error()
+                .unwrap_or_else(|| "EasyTier 实例已停止".into());
+            self.status = error.clone();
+            self.session_state = SessionState::Failed(error);
+            self.lan_announcer = None;
             self.running = None;
             self.monitor = None;
             self.metrics_rx = None;
@@ -191,15 +219,11 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         self.download_rx = Some(receiver);
         self.status = "正在准备下载…".into();
-        download::download_easytier(sender);
+        download::download_release(self.release_url.trim().to_owned(), sender);
     }
 
     fn create_room(&mut self) {
         if self.running.is_some() || self.detect_rx.is_some() {
-            return;
-        }
-        if !core::core_path().is_file() {
-            self.status = "创建房间失败：请先安装 EasyTier".into();
             return;
         }
         self.creating_room = true;
@@ -229,21 +253,25 @@ impl App {
     }
 
     fn launch_host(&mut self, port: u16) {
+        self.session_state = SessionState::Starting;
         let result = Invite::new(port).and_then(|invite| {
             let peers = core::parse_peers(&self.peers);
-            core::start_host(&core::core_path(), &invite, &peers).map(|child| (invite, child))
+            let listeners = core::parse_peers(&self.server_listeners);
+            embedded::Runtime::start_host(&invite, &peers, &listeners)
+                .map(|runtime| (invite, runtime))
         });
         match result {
-            Ok((invite, child)) => {
+            Ok((invite, runtime)) => {
                 self.invite_output = invite.encode();
-                let rpc_port = child.rpc_port;
-                self.running = Some(child);
-                self.begin_monitor(rpc_port);
+                self.begin_monitor(runtime.handle());
+                self.running = Some(runtime);
+                self.session_state = SessionState::Connected;
                 self.save_peers();
                 self.status = format!("房间已启动，LAN 端口 {port}，请复制邀请码给好友");
             }
             Err(error) => {
                 self.invite_output.clear();
+                self.session_state = SessionState::Failed(error.clone());
                 self.status = format!("创建房间失败：{error}");
             }
         }
@@ -253,46 +281,56 @@ impl App {
         if self.running.is_some() {
             return;
         }
+        self.session_state = SessionState::Starting;
         let result = Invite::decode(&self.invite_input).and_then(|invite| {
             let port = invite.port;
             let peers = core::parse_peers(&self.peers);
-            core::start_join(&core::core_path(), &invite, port, &peers).map(|child| (port, child))
+            let listeners = core::parse_peers(&self.server_listeners);
+            embedded::Runtime::start_join(&invite, port, &peers, &listeners)
+                .map(|runtime| (port, runtime))
         });
         match result {
-            Ok((port, child)) => {
-                let rpc_port = child.rpc_port;
-                self.running = Some(child);
-                self.begin_monitor(rpc_port);
+            Ok((port, runtime)) => {
+                self.begin_monitor(runtime.handle());
+                self.lan_announcer = LanAnnouncer::start(port, "zbtier 联机世界".into()).ok();
+                self.running = Some(runtime);
+                self.session_state = SessionState::Connected;
                 self.save_peers();
-                self.status = format!("已加入房间，请在 Minecraft 中连接 127.0.0.1:{port}");
+                self.status = format!(
+                    "已加入房间，世界将自动出现在 Minecraft 局域网列表（127.0.0.1:{port}）"
+                );
             }
-            Err(error) => self.status = format!("加入房间失败：{error}"),
+            Err(error) => {
+                self.session_state = SessionState::Failed(error.clone());
+                self.status = format!("加入房间失败：{error}");
+            }
         }
     }
 
     fn stop(&mut self) {
+        self.session_state = SessionState::Stopping;
+        self.lan_announcer = None;
         self.monitor = None;
         self.metrics_rx = None;
-        if let Some(mut runtime) = self.running.take() {
-            let _ = runtime.child.kill();
-            let _ = runtime.child.wait();
-            self.status = "联机已停止".into();
-        }
+        self.running = None;
+        self.session_state = SessionState::Idle;
+        self.status = "联机已停止".into();
         self.metrics = NetworkMetrics::default();
         self.metrics_error = None;
         self.download_history.clear();
         self.upload_history.clear();
     }
 
-    fn begin_monitor(&mut self, rpc_port: u16) {
+    fn begin_monitor(&mut self, handle: embedded::InstanceHandle) {
         let (sender, receiver) = mpsc::channel();
-        self.monitor = Some(Monitor::start(core::cli_path(), rpc_port, sender));
+        self.monitor = Some(Monitor::start(handle, sender));
         self.metrics_rx = Some(receiver);
     }
-
     fn save_peers(&self) {
         let peers = core::parse_peers(&self.peers).join("\n");
         let _ = fs::write(core::app_dir().join("peers.txt"), peers);
+        let listeners = core::parse_peers(&self.server_listeners).join("\n");
+        let _ = fs::write(core::app_dir().join("listeners.txt"), listeners);
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -696,7 +734,7 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("实时流量").size(22.0).strong().color(TEXT));
             ui.label(
-                RichText::new("每 2 秒从 EasyTier RPC 采样一次")
+                RichText::new("每 2 秒从内嵌 EasyTier 实例读取一次")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -813,69 +851,135 @@ impl App {
         });
         ui.add_space(18.0);
         card(ui, |ui| {
-            let log = fs::read_to_string(core::app_dir().join("easytier.log"))
-                .unwrap_or_else(|_| "暂无 EasyTier 日志".into());
-            let tail = log
-                .lines()
-                .rev()
-                .take(40)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("最近日志").size(18.0).strong().color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new("复制日志").corner_radius(8))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(log.clone());
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            egui::ScrollArea::both()
-                .id_salt("runtime-log")
-                .max_height(240.0)
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tail)
-                                .font(egui::FontId::monospace(12.0))
-                                .color(TEXT),
-                        )
-                        .selectable(true),
-                    );
-                });
+            ui.label(RichText::new("会话诊断").size(18.0).strong().color(TEXT));
+            ui.add_space(8.0);
+            key_value(ui, "会话状态", &format!("{:?}", self.session_state));
+            key_value(
+                ui,
+                "实例错误",
+                &self
+                    .running
+                    .as_ref()
+                    .and_then(|runtime| runtime.error())
+                    .unwrap_or_else(|| "无".into()),
+            );
+            key_value(
+                ui,
+                "服务器监听",
+                &if self.server_listeners.trim().is_empty() {
+                    "已关闭".into()
+                } else {
+                    core::parse_peers(&self.server_listeners).join(", ")
+                },
+            );
+            key_value(
+                ui,
+                "监控状态",
+                self.metrics_error.as_deref().unwrap_or("正常"),
+            );
         });
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            let installed = core::core_path().is_file();
             ui.label(
-                RichText::new("EasyTier 状态")
+                RichText::new("内嵌 EasyTier 引擎")
                     .size(22.0)
                     .strong()
                     .color(TEXT),
             );
             ui.add_space(8.0);
-            key_value(ui, "安装状态", if installed { "已安装" } else { "未安装" });
-            key_value(ui, "组件路径", &core::core_path().display().to_string());
+            key_value(ui, "集成方式", "Rust 源码内嵌（不使用 easytier-cli）");
+            key_value(ui, "EasyTier 版本", easytier::VERSION);
+            key_value(
+                ui,
+                "运行状态",
+                if self.running.is_some() {
+                    "运行中"
+                } else {
+                    "未连接"
+                },
+            );
+        });
+        ui.add_space(18.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Minecraft 启动器")
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("重新检测").corner_radius(8))
+                        .clicked()
+                    {
+                        self.launchers = launcher::detect_launchers();
+                        self.status =
+                            format!("已检测到 {} 个 Minecraft 启动器", self.launchers.len());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if self.launchers.is_empty() {
+                ui.label(
+                    RichText::new("未检测到官方启动器、PCL2、HMCL 或 Prism Launcher。")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                for install in &self.launchers {
+                    ui.group(|ui| {
+                        ui.label(RichText::new(install.kind.name()).strong().color(TEXT));
+                        ui.label(
+                            RichText::new(install.path.display().to_string())
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        if install.game_dirs.is_empty() {
+                            ui.label(RichText::new("未找到实例目录").size(11.0).color(ERROR));
+                        } else {
+                            for game_dir in &install.game_dirs {
+                                ui.label(
+                                    RichText::new(format!("实例：{}", game_dir.display()))
+                                        .size(11.0)
+                                        .color(PRIMARY_DARK),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        });
+        ui.add_space(18.0);
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("GitHub Release 下载")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(
+                    "粘贴具体 Release 文件地址，zbtier 会测速并选择 GitHub 直连或加速通道。",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.add(singleline_input(
+                &mut self.release_url,
+                "https://github.com/owner/repo/releases/download/tag/file.zip",
+            ));
+            ui.add_space(10.0);
             if ui
                 .add_enabled(
-                    self.download_rx.is_none() && self.running.is_none(),
-                    egui::Button::new(if installed {
-                        "重新下载安装"
-                    } else {
-                        "自动下载安装"
-                    })
-                    .fill(Color32::from_rgb(230, 232, 234))
-                    .corner_radius(8),
+                    self.download_rx.is_none(),
+                    egui::Button::new("下载 Release 文件")
+                        .fill(PRIMARY)
+                        .corner_radius(8),
                 )
                 .clicked()
             {
@@ -884,15 +988,19 @@ impl App {
         });
         ui.add_space(18.0);
         card(ui, |ui| {
-            ui.label(RichText::new("运行目录").size(18.0).strong().color(TEXT));
-            ui.label(RichText::new("EasyTier 组件、日志和节点设置会保存在此目录。修改后需要重新下载 EasyTier。新目录不会自动移动旧文件。").size(12.0).color(MUTED));
+            ui.label(RichText::new("数据目录").size(18.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("节点设置、服务器监听配置和下载文件保存在此目录。")
+                    .size(12.0)
+                    .color(MUTED),
+            );
             ui.add_space(10.0);
             ui.add_enabled_ui(self.running.is_none(), |ui| {
                 ui.add(singleline_input(&mut self.runtime_dir, "请输入绝对路径"));
                 ui.add_space(10.0);
                 if ui
                     .add(
-                        egui::Button::new("保存运行目录")
+                        egui::Button::new("保存数据目录")
                             .fill(PRIMARY)
                             .corner_radius(8),
                     )
@@ -902,41 +1010,48 @@ impl App {
                     match core::set_app_dir(&path) {
                         Ok(()) => {
                             self.runtime_dir = core::app_dir().display().to_string();
-                            self.status = "运行目录已保存，请在设置中重新下载 EasyTier".into();
+                            self.status = "数据目录已保存".into();
                         }
-                        Err(error) => self.status = format!("运行目录保存失败：{error}"),
+                        Err(error) => self.status = format!("数据目录保存失败：{error}"),
                     }
                 }
             });
-            if self.running.is_some() {
-                ui.label(
-                    RichText::new("请先停止联机再修改运行目录。")
-                        .size(11.0)
-                        .color(ERROR),
-                );
-            }
         });
         ui.add_space(18.0);
         card(ui, |ui| {
             ui.label(RichText::new("共享节点").size(18.0).strong().color(TEXT));
             ui.label(
-                RichText::new("房主和玩家必须使用相同节点，每行一个。")
+                RichText::new("用于加入已有 EasyTier 节点，每行一个地址。")
                     .size(12.0)
                     .color(MUTED),
             );
             ui.add_space(8.0);
-            ui.add(multiline_input(&mut self.peers, 5));
+            ui.add(multiline_input(&mut self.peers, 4));
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("EasyTier 服务器监听")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new("留空表示关闭；填写后本机可作为 EasyTier 节点，例如 tcp://0.0.0.0:11010 和 udp://0.0.0.0:11010。")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.add(multiline_input(&mut self.server_listeners, 3));
             ui.add_space(10.0);
             if ui
                 .add(
-                    egui::Button::new("保存节点设置")
+                    egui::Button::new("保存网络设置")
                         .fill(PRIMARY)
                         .corner_radius(8),
                 )
                 .clicked()
             {
                 self.save_peers();
-                self.status = "共享节点设置已保存".into();
+                self.status = "网络设置已保存".into();
             }
         });
     }
@@ -1361,8 +1476,7 @@ fn configure_fonts(context: &egui::Context) {
         .insert("cjk".into(), egui::FontData::from_owned(bytes).into());
     fonts.font_data.insert(
         "iconfont".into(),
-        egui::FontData::from_static(include_bytes!("../font_5208536_738xvr3if35/iconfont.ttf"))
-            .into(),
+        egui::FontData::from_static(include_bytes!("../font/iconfont.ttf")).into(),
     );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts

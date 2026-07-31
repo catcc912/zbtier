@@ -2,7 +2,10 @@
 
 mod core;
 mod download;
+mod embedded;
 mod gui;
+mod lan;
+mod launcher;
 mod metrics;
 
 fn main() -> eframe::Result {

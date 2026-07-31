@@ -8,8 +8,8 @@
 
 # Source artwork and icon-font demo files
 /assets/original/
-/font_5208536_738xvr3if35/*
-!/font_5208536_738xvr3if35/iconfont.ttf
+/font/*
+!/font/iconfont.ttf
 
 # Editor and OS files
 /.idea/

@@ -1,11 +1,11 @@
 use std::{
     env,
     fmt::Write as _,
-    fs::{self, File},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(10, 114, 114, 1);
@@ -62,143 +62,6 @@ impl Invite {
     }
 }
 
-pub struct Runtime {
-    pub child: Child,
-    pub rpc_port: u16,
-}
-
-pub fn start_host(core: &Path, invite: &Invite, peers: &[String]) -> Result<Runtime, String> {
-    start(
-        core,
-        invite,
-        peers,
-        [
-            "--ipv4".into(),
-            HOST_IP.to_string(),
-            "--hostname".into(),
-            hostname("host"),
-            "--private-mode".into(),
-            "true".into(),
-            "--tcp-whitelist".into(),
-            invite.port.to_string(),
-            "--udp-whitelist".into(),
-            invite.port.to_string(),
-        ],
-    )
-}
-
-pub fn start_join(
-    core: &Path,
-    invite: &Invite,
-    local_port: u16,
-    peers: &[String],
-) -> Result<Runtime, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, local_port))
-        .map_err(|_| format!("本地端口 {local_port} 已被占用"))?;
-    start(
-        core,
-        invite,
-        peers,
-        [
-            "--dhcp".into(),
-            "true".into(),
-            "--hostname".into(),
-            hostname("player"),
-            "--private-mode".into(),
-            "true".into(),
-            "--tcp-whitelist".into(),
-            "0".into(),
-            "--udp-whitelist".into(),
-            "0".into(),
-            "--port-forward".into(),
-            format!("tcp://127.0.0.1:{local_port}/{HOST_IP}:{}", invite.port),
-            "--port-forward".into(),
-            format!("udp://127.0.0.1:{local_port}/{HOST_IP}:{}", invite.port),
-        ],
-    )
-}
-
-fn start(
-    core: &Path,
-    invite: &Invite,
-    peers: &[String],
-    extra: impl IntoIterator<Item = String>,
-) -> Result<Runtime, String> {
-    if !core.is_file() {
-        return Err("请先下载 EasyTier".into());
-    }
-    if peers.is_empty() {
-        return Err("请至少填写一个共享节点".into());
-    }
-    let rpc_port = free_local_port()?;
-    let mut args = vec![
-        "--instance-name".into(),
-        "default".into(),
-        "--network-name".into(),
-        format!("zbtier-{}", invite.room),
-        "--network-secret".into(),
-        invite.secret.clone(),
-        "--listeners".into(),
-        "0".into(),
-        "--rpc-portal".into(),
-        format!("127.0.0.1:{rpc_port}"),
-    ];
-    for peer in peers {
-        args.extend(["--peers".into(), peer.clone()]);
-    }
-    args.extend(extra);
-    let log = File::create(app_dir().join("easytier.log"))
-        .map_err(|error| format!("无法创建日志：{error}"))?;
-    let mut command = Command::new(core);
-    command
-        .current_dir(core.parent().unwrap_or_else(|| Path::new(".")))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|error| error.to_string())?)
-        .stderr(log);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("启动 EasyTier 失败：{error}"))?;
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    if let Some(status) = child
-        .try_wait()
-        .map_err(|error| format!("检查 EasyTier 状态失败：{error}"))?
-    {
-        return Err(format_exit(status));
-    }
-    Ok(Runtime { child, rpc_port })
-}
-
-fn free_local_port() -> Result<u16, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|address| address.port())
-        .map_err(|error| format!("无法分配监控端口：{error}"))
-}
-
-pub fn format_exit(status: std::process::ExitStatus) -> String {
-    let log = fs::read_to_string(app_dir().join("easytier.log")).unwrap_or_default();
-    let detail = log
-        .lines()
-        .rev()
-        .take(10)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    if detail.is_empty() {
-        format!("EasyTier 启动失败：{status}")
-    } else {
-        format!("EasyTier 启动失败：{status}\n{detail}")
-    }
-}
-
 pub fn parse_peers(text: &str) -> Vec<String> {
     let mut peers: Vec<_> = text
         .trim_start_matches('\u{feff}')
@@ -210,22 +73,6 @@ pub fn parse_peers(text: &str) -> Vec<String> {
     peers.sort();
     peers.dedup();
     peers
-}
-
-pub fn core_path() -> PathBuf {
-    app_dir().join("easytier").join(if cfg!(windows) {
-        "easytier-core.exe"
-    } else {
-        "easytier-core"
-    })
-}
-
-pub fn cli_path() -> PathBuf {
-    app_dir().join("easytier").join(if cfg!(windows) {
-        "easytier-cli.exe"
-    } else {
-        "easytier-cli"
-    })
 }
 
 pub fn app_dir() -> PathBuf {
@@ -272,47 +119,164 @@ pub fn detect_lan_port() -> Result<(u16, PathBuf), String> {
             .and_then(|metadata| metadata.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH)
     });
+    let mut last_log_port = None;
     for path in logs.into_iter().rev() {
-        if let Ok(text) = tail(&path, 2 * 1024 * 1024)
+        if let Ok(text) = tail(&path, 4 * 1024 * 1024)
             && let Some(port) = parse_lan_port(&text)
-            && lan_port_is_listening(port)
         {
-            return Ok((port, path));
+            if minecraft_port_is_live(port) {
+                return Ok((port, path));
+            }
+            last_log_port.get_or_insert((port, path));
         }
     }
-    Err("未在 Minecraft 日志中找到已开放的 LAN 端口".into())
+
+    if let Some((port, process_id)) = detect_java_minecraft_port() {
+        return Ok((port, PathBuf::from(format!("Java 进程 {process_id}"))));
+    }
+
+    Err(
+        "未检测到已开放的 Minecraft 局域网世界；请确认世界内已点击“对局域网开放”并保持游戏运行"
+            .into(),
+    )
 }
 
-fn lan_port_is_listening(port: u16) -> bool {
-    TcpStream::connect_timeout(
+fn minecraft_port_is_live(port: u16) -> bool {
+    minecraft_status_ping(port).is_ok()
+        || TcpStream::connect_timeout(
+            &(Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_millis(350),
+        )
+        .is_ok()
+}
+
+fn minecraft_status_ping(port: u16) -> Result<(), String> {
+    let mut stream = TcpStream::connect_timeout(
         &(Ipv4Addr::LOCALHOST, port).into(),
-        std::time::Duration::from_millis(250),
+        Duration::from_millis(500),
     )
-    .is_ok()
+    .map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(700)))
+        .map_err(|error| error.to_string())?;
+
+    let address = b"127.0.0.1";
+    let mut handshake = Vec::new();
+    write_varint(&mut handshake, 0);
+    write_varint(&mut handshake, -1);
+    write_varint(&mut handshake, address.len() as i32);
+    handshake.extend_from_slice(address);
+    handshake.extend_from_slice(&port.to_be_bytes());
+    write_varint(&mut handshake, 1);
+    let mut packet = Vec::new();
+    write_varint(&mut packet, handshake.len() as i32);
+    packet.extend_from_slice(&handshake);
+    packet.extend_from_slice(&[1, 0]);
+    stream
+        .write_all(&packet)
+        .map_err(|error| error.to_string())?;
+
+    let length = read_varint(&mut stream)?;
+    if !(2..=1024 * 1024).contains(&length) {
+        return Err("Minecraft 状态包长度异常".into());
+    }
+    let packet_id = read_varint(&mut stream)?;
+    if packet_id != 0 {
+        return Err("端口没有返回 Minecraft 状态包".into());
+    }
+    let json_length = read_varint(&mut stream)?;
+    if json_length <= 0 || json_length > length {
+        return Err("Minecraft 状态 JSON 长度异常".into());
+    }
+    let mut first = [0_u8; 1];
+    stream
+        .read_exact(&mut first)
+        .map_err(|error| error.to_string())?;
+    if first[0] != b'{' {
+        return Err("端口没有返回 Minecraft 状态 JSON".into());
+    }
+    Ok(())
+}
+
+fn write_varint(output: &mut Vec<u8>, value: i32) {
+    let mut value = value as u32;
+    loop {
+        if value & !0x7f == 0 {
+            output.push(value as u8);
+            return;
+        }
+        output.push(((value & 0x7f) | 0x80) as u8);
+        value >>= 7;
+    }
+}
+
+fn read_varint(input: &mut impl Read) -> Result<i32, String> {
+    let mut value = 0_u32;
+    for offset in 0..5 {
+        let mut byte = [0_u8; 1];
+        input
+            .read_exact(&mut byte)
+            .map_err(|error| error.to_string())?;
+        value |= ((byte[0] & 0x7f) as u32) << (offset * 7);
+        if byte[0] & 0x80 == 0 {
+            return Ok(value as i32);
+        }
+    }
+    Err("VarInt 过长".into())
+}
+
+#[cfg(windows)]
+fn detect_java_minecraft_port() -> Option<(u16, u32)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let script = r#"
+$java = Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -in @('java.exe','javaw.exe') -and $_.CommandLine -match '(minecraft|net\.minecraft|forge|fabric|quilt|neoforge)'
+} | Select-Object -ExpandProperty ProcessId
+if ($java) {
+  Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $_.OwningProcess -in $java -and $_.LocalPort -gt 1024 } |
+    ForEach-Object { "{0},{1}" -f $_.LocalPort,$_.OwningProcess }
+}
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (port, process_id) = line.trim().split_once(',')?;
+            Some((port.parse().ok()?, process_id.parse().ok()?))
+        })
+        .find(|(port, _)| minecraft_status_ping(*port).is_ok())
+}
+
+#[cfg(not(windows))]
+fn detect_java_minecraft_port() -> Option<(u16, u32)> {
+    None
 }
 
 fn search_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    let mut roots = crate::launcher::minecraft_game_dirs();
     if let Ok(path) = env::current_dir() {
         roots.push(path);
     }
     if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
-        let home = PathBuf::from(home);
-        roots.extend([home.join(".minecraft"), home.join("Desktop")]);
-    }
-    if let Some(appdata) = env::var_os("APPDATA") {
-        let appdata = PathBuf::from(appdata);
-        roots.extend([
-            appdata.join(".minecraft"),
-            appdata.join("HMCL"),
-            appdata.join("PCL"),
-        ]);
+        roots.push(PathBuf::from(home).join(".minecraft"));
     }
     roots.sort();
     roots.dedup();
     roots
 }
-
 fn collect_logs(path: &Path, depth: u8, output: &mut Vec<PathBuf>) {
     if depth > 6 || output.len() > 256 || !path.is_dir() {
         return;
@@ -340,25 +304,25 @@ fn tail(path: &Path, max: usize) -> Result<String, String> {
 }
 
 pub fn parse_lan_port(text: &str) -> Option<u16> {
-    const MARKERS: [&str; 3] = [
+    const MARKERS: [&str; 4] = [
         "Local game hosted on port ",
         "Started serving on ",
         "Starting Minecraft server on ",
+        "Published LAN server on port ",
     ];
     text.lines().rev().find_map(|line| {
         MARKERS.iter().find_map(|marker| {
             let rest = line.rsplit_once(marker)?.1;
-            let digits: String = rest
-                .chars()
-                .skip_while(|character| !character.is_ascii_digit())
-                .take_while(|character| character.is_ascii_digit())
-                .collect();
-            digits.parse().ok().filter(|port| *port > 0)
+            rest.split(|character: char| !character.is_ascii_digit())
+                .filter(|value| !value.is_empty())
+                .filter_map(|value| value.parse::<u16>().ok())
+                .filter(|port| *port > 0)
+                .next_back()
         })
     })
 }
 
-fn hostname(role: &str) -> String {
+pub(crate) fn hostname(role: &str) -> String {
     let host = env::var("COMPUTERNAME")
         .or_else(|_| env::var("HOSTNAME"))
         .unwrap_or_else(|_| "minecraft".into());
@@ -424,6 +388,10 @@ mod tests {
         );
         assert_eq!(
             parse_lan_port("Starting Minecraft server on *:25565"),
+            Some(25565)
+        );
+        assert_eq!(
+            parse_lan_port("[Render thread/INFO]: Published LAN server on port 25565"),
             Some(25565)
         );
     }

@@ -1,17 +1,23 @@
 [package]
 name = "zbtier"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Minecraft-oriented EasyTier GUI"
+description = "Minecraft GUI powered by embedded EasyTier"
 license = "MIT"
 build = "build.rs"
 
 [dependencies]
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 getrandom = "0.3"
+cidr = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+url = "2"
+easytier = { path = "vendor/EasyTier/easytier", default-features = false, features = ["aes-gcm", "smoltcp", "tun", "dhcp-ipv4", "tcp-hole-punch"] }
+easytier-core = { path = "vendor/EasyTier/easytier-core", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-serde_json = "1"
-zip = { version = "6", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 winresource = "0.1"
+
+[patch."https://github.com/easytier/thunk.git"]
+thunk-rs = { path = "vendor/thunk-rs" }
