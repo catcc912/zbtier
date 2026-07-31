@@ -1,0 +1,20 @@
+/target/
+*.pdb
+
+# Local snapshots and generated design drafts
+/backups/
+/stitch_modern_ui_enhancement/
+/rollback-ui.ps1
+
+# Source artwork and icon-font demo files
+/assets/original/
+/font_5208536_738xvr3if35/*
+!/font_5208536_738xvr3if35/iconfont.ttf
+
+# Editor and OS files
+/.idea/
+/.vscode/
+*.swp
+*.tmp
+.DS_Store
+Thumbs.db
